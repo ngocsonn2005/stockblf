@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: blox-fruit-stock-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: StockPolling__IntervalSeconds
+        value: "120"
+      - key: ConnectionStrings__DefaultConnection
+        value: "Data Source=/app/data/stock_blox_fruit.db"

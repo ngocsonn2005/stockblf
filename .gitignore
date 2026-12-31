@@ -1,0 +1,32 @@
+# .NET / ASP.NET Core / SQLite
+backend/bin/
+backend/obj/
+backend/out/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.user
+*.suo
+.vs/
+
+# Node / Expo / React Native
+node_modules/
+.expo/
+dist/
+web-build/
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+Thumbs.db
