@@ -1,3 +1,5 @@
+import { DEFAULT_API_BASE_URL } from '../config/apiConfig';
+
 export function formatBeli(price: number | null): string {
   if (price === null || Number.isNaN(price)) {
     return '—';
@@ -82,10 +84,10 @@ export function formatSourceLabel(sourceName: string | null): string {
 export function normalizeApiBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
   if (!trimmed) {
-    return 'http://localhost:5099';
+    return DEFAULT_API_BASE_URL;
   }
   if (/^https?:\/\//i.test(trimmed)) {
     return trimmed;
   }
-  return `http://${trimmed}`;
+  return `https://${trimmed}`;
 }

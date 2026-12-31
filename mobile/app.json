@@ -28,6 +28,12 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "200bd687-a610-4b26-8644-2c800dcae306"
+      }
+    },
+    "owner": "son2005"
   }
 }

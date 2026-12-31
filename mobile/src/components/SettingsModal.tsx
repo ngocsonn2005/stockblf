@@ -15,6 +15,7 @@ import {
   View,
 } from 'react-native';
 import { stockApi } from '../api/stockApi';
+import { API_URL_PRESETS, DEFAULT_API_BASE_URL } from '../config/apiConfig';
 import {
   truncateExpoToken,
   type PushPermissionStatus,
@@ -32,11 +33,6 @@ interface ActionFeedback {
   ok: boolean;
   message: string;
 }
-
-const PRESET_URLS = [
-  { label: 'Android Emulator', url: 'http://10.0.2.2:5099' },
-  { label: 'Localhost', url: 'http://localhost:5099' },
-] as const;
 
 function getPushBadgeInfo(status: PushPermissionStatus): {
   label: string;
@@ -255,8 +251,8 @@ export function SettingsModal({ visible, onClose }: SettingsModalProps) {
               </View>
 
               <Text style={styles.description}>
-                Khi test trên điện thoại thật qua Expo Go, nhập IP LAN máy tính chạy ASP.NET Core,
-                ví dụ: <Text style={styles.mono}>http://192.168.1.10:5099</Text>
+                Mặc định app kết nối thẳng tới Backend 24/7 trên Render. Bạn có thể đổi sang IP LAN
+                khi muốn test local (VD: <Text style={styles.mono}>http://192.168.1.10:5099</Text>).
               </Text>
 
               <TextInput
@@ -265,7 +261,7 @@ export function SettingsModal({ visible, onClose }: SettingsModalProps) {
                   setDraftUrl(text);
                   setHealthResult(null);
                 }}
-                placeholder="http://192.168.1.x:5099"
+                placeholder={DEFAULT_API_BASE_URL}
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -274,7 +270,7 @@ export function SettingsModal({ visible, onClose }: SettingsModalProps) {
               />
 
               <View style={styles.presetsRow}>
-                {PRESET_URLS.map((preset) => (
+                {API_URL_PRESETS.map((preset) => (
                   <Pressable
                     key={preset.url}
                     onPress={() => {

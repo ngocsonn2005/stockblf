@@ -1,22 +1,14 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Platform } from 'react-native';
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import { stockApi } from '../api/stockApi';
+import { DEFAULT_API_BASE_URL } from '../config/apiConfig';
 import {
   registerForPushNotificationsAsync,
   type PushPermissionStatus,
   type PushRegistrationResult,
 } from '../services/notifications';
 import { normalizeApiBaseUrl } from '../utils/formatters';
-
-function getDefaultApiBaseUrl(): string {
-  // Android emulator maps host localhost to 10.0.2.2; physical devices can edit LAN IP in Settings
-  if (Platform.OS === 'android') {
-    return 'http://10.0.2.2:5099';
-  }
-  return 'http://localhost:5099';
-}
 
 export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'error';
 
@@ -52,7 +44,7 @@ export const useAppStore = create<AppStoreState>()(
       watchlist: [],
       notifyNormal: true,
       notifyMirage: true,
-      apiBaseUrl: getDefaultApiBaseUrl(),
+      apiBaseUrl: DEFAULT_API_BASE_URL,
       expoPushToken: null,
       hasHydrated: false,
 
