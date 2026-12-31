@@ -15,6 +15,7 @@
     },
     "android": {
       "package": "com.ngocson.bloxfruitstock",
+      "googleServicesFile": "./google-services.json",
       "permissions": [
         "android.permission.POST_NOTIFICATIONS"
       ],

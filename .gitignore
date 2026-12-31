@@ -26,6 +26,9 @@ yarn-error.*
 *.orig.*
 .env
 .env.local
+google-services.json
+GoogleService-Info.plist
+*-firebase-adminsdk-*.json
 
 # OS / Editor
 .DS_Store
