@@ -362,4 +362,16 @@ app.MapGet("/api/v1/admin/notification-logs", async (
     });
 });
 
+// 6. POST /api/v1/admin/cleanup
+app.MapPost("/api/v1/admin/cleanup", async (StockSyncService syncService, CancellationToken ct) =>
+{
+    var (deletedSnapshots, deletedLogs) = await syncService.CleanupAllOldDataAsync(ct);
+    return Results.Ok(new
+    {
+        deletedSnapshots,
+        deletedLogs,
+        cleanedAtUtc = DateTime.UtcNow
+    });
+});
+
 app.Run();

@@ -11,9 +11,19 @@ public sealed class StockSyncService(
     AppDbContext db,
     StockProviderOrchestrator orchestrator,
     IPushNotificationSender pushSender,
+    IConfiguration configuration,
     ILogger<StockSyncService> logger)
 {
     private static readonly SemaphoreSlim SyncLock = new(1, 1);
+
+    private readonly int _maxSnapshotsPerType =
+        Math.Clamp(configuration.GetValue("DataRetention:MaxSnapshotsPerType", 50), 5, 500);
+
+    private readonly int _maxNotificationLogs =
+        Math.Clamp(configuration.GetValue("DataRetention:MaxNotificationLogs", 200), 20, 5000);
+
+    private readonly int _notificationLogRetentionDays =
+        Math.Clamp(configuration.GetValue("DataRetention:NotificationLogRetentionDays", 30), 1, 365);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -222,6 +232,91 @@ public sealed class StockSyncService(
             snapshotHash[..12]);
 
         await NotifyMatchedDevicesAsync(snapshot, items, ct);
+        await CleanupOldDataSafelyAsync(stockType, ct);
+    }
+
+    public async Task<(int DeletedSnapshots, int DeletedLogs)> CleanupAllOldDataAsync(CancellationToken ct = default)
+    {
+        var deletedNormal = await PruneSnapshotsForTypeAsync(StockTypes.Normal, ct);
+        var deletedMirage = await PruneSnapshotsForTypeAsync(StockTypes.Mirage, ct);
+        var deletedLogs = await PruneNotificationLogsAsync(ct);
+        return (deletedNormal + deletedMirage, deletedLogs);
+    }
+
+    private async Task CleanupOldDataSafelyAsync(string stockType, CancellationToken ct)
+    {
+        try
+        {
+            var deletedSnapshots = await PruneSnapshotsForTypeAsync(stockType, ct);
+            var deletedLogs = await PruneNotificationLogsAsync(ct);
+
+            if (deletedSnapshots > 0 || deletedLogs > 0)
+            {
+                logger.LogInformation(
+                    "Auto-cleanup removed {DeletedSnapshots} old {StockType} snapshots and {DeletedLogs} old notification logs.",
+                    deletedSnapshots,
+                    stockType,
+                    deletedLogs);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Auto-cleanup encountered a non-fatal error for {StockType}.", stockType);
+        }
+    }
+
+    private async Task<int> PruneSnapshotsForTypeAsync(string stockType, CancellationToken ct)
+    {
+        var staleIds = await db.StockSnapshots
+            .AsNoTracking()
+            .Where(s => s.StockType == stockType)
+            .OrderByDescending(s => s.FetchedAtUtc)
+            .ThenByDescending(s => s.Id)
+            .Skip(_maxSnapshotsPerType)
+            .Select(s => s.Id)
+            .ToListAsync(ct);
+
+        if (staleIds.Count == 0)
+        {
+            return 0;
+        }
+
+        // Detach referencing logs first for safe cross-provider deletion (SQLite & PostgreSQL)
+        await db.NotificationLogs
+            .Where(l => l.SnapshotId.HasValue && staleIds.Contains(l.SnapshotId.Value))
+            .ExecuteUpdateAsync(setters => setters.SetProperty(l => l.SnapshotId, (int?)null), ct);
+
+        return await db.StockSnapshots
+            .Where(s => staleIds.Contains(s.Id))
+            .ExecuteDeleteAsync(ct);
+    }
+
+    private async Task<int> PruneNotificationLogsAsync(CancellationToken ct)
+    {
+        var cutoffUtc = DateTime.UtcNow.AddDays(-_notificationLogRetentionDays);
+        var deletedByAge = await db.NotificationLogs
+            .Where(l => l.SentAtUtc < cutoffUtc)
+            .ExecuteDeleteAsync(ct);
+
+        var overflowIds = await db.NotificationLogs
+            .AsNoTracking()
+            .OrderByDescending(l => l.SentAtUtc)
+            .ThenByDescending(l => l.Id)
+            .Skip(_maxNotificationLogs)
+            .Select(l => l.Id)
+            .ToListAsync(ct);
+
+        var deletedByCount = overflowIds.Count > 0
+            ? await db.NotificationLogs
+                .Where(l => overflowIds.Contains(l.Id))
+                .ExecuteDeleteAsync(ct)
+            : 0;
+
+        return deletedByAge + deletedByCount;
     }
 
     private async Task NotifyMatchedDevicesAsync(
