@@ -53,7 +53,11 @@ Gói Free của Render sẽ tự ngủ sau 15 phút không có request HTTP (khi
    - **Execution schedule:** chọn mỗi **10 phút** (`*/10 * * * *`).
 3. Lưu và bật Cronjob.
 
-> **Lưu ý:** Gói Free của Render dùng ổ đĩa tạm (ephemeral), nên khi server khởi động lại từ đầu file SQLite trong `/app/data` sẽ được tạo mới (app mobile sẽ tự đồng bộ lại `ExpoPushToken` + `watchlist` mỗi lần mở app). Nếu muốn lưu lịch sử vĩnh viễn qua các lần redeploy, có thể gắn Render Persistent Disk hoặc chuyển sang database ngoài.
+> **Lưu dữ liệu vĩnh viễn miễn phí với PostgreSQL (Neon.tech):**
+> Gói Free của Render dùng ổ đĩa tạm (ephemeral), nên nếu dùng SQLite mỗi lần Render khởi động lại sẽ mất danh sách thiết bị đã đăng ký. Backend đã hỗ trợ tự động chuyển sang **PostgreSQL** khi có biến môi trường `DATABASE_URL`:
+> 1. Tạo project miễn phí tại [neon.tech](https://neon.tech) (đăng nhập bằng GitHub) → copy chuỗi **Connection string** (`postgresql://...`).
+> 2. Vào **Render Dashboard → `blox-fruit-stock-api` → Environment** → thêm biến `DATABASE_URL` = chuỗi `postgresql://...` vừa copy → bấm **Save Changes**.
+> 3. Kiểm tra lại `https://<ten-app>.onrender.com/health` thấy `"databaseProvider": "postgresql"` là thành công (xem lịch sử gửi push tại `/api/v1/admin/notification-logs`).
 
 ---
 

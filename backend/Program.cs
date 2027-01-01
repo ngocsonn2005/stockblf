@@ -18,11 +18,23 @@ if (!string.IsNullOrWhiteSpace(portEnv) &&
     builder.WebHost.UseUrls($"http://0.0.0.0:{portEnv.Trim()}");
 }
 
-var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
-                       ?? "Data Source=stock_blox_fruit.db";
+var dbConfig = DatabaseConfig.Resolve(builder.Configuration);
 
 builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseSqlite(connectionString));
+{
+    if (dbConfig.IsPostgreSql)
+    {
+        options.UseNpgsql(dbConfig.ConnectionString, npgsql =>
+            npgsql.EnableRetryOnFailure(
+                maxRetryCount: 3,
+                maxRetryDelay: TimeSpan.FromSeconds(5),
+                errorCodesToAdd: null));
+    }
+    else
+    {
+        options.UseSqlite(dbConfig.ConnectionString);
+    }
+});
 
 builder.Services.AddCors(options =>
 {
@@ -77,12 +89,18 @@ builder.Services.AddHostedService<StockPollingWorker>();
 
 var app = builder.Build();
 
-// Ensure SQLite database & tables exist and enable WAL mode for safe concurrent reads/writes
+// Ensure database & tables exist (enable WAL mode when running on SQLite)
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    var startupLogger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");
+    startupLogger.LogInformation("Initializing database using provider '{Provider}'.", dbConfig.ProviderName);
+
     await db.Database.EnsureCreatedAsync();
-    await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
+    if (!dbConfig.IsPostgreSql)
+    {
+        await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
+    }
 }
 
 app.UseCors();
@@ -96,12 +114,15 @@ app.MapGet("/health", async (AppDbContext db, CancellationToken ct) =>
 {
     var snapshotCount = await db.StockSnapshots.CountAsync(ct);
     var activeDevices = await db.DeviceSubscriptions.CountAsync(d => d.IsActive, ct);
+    var notificationLogCount = await db.NotificationLogs.CountAsync(ct);
     return Results.Ok(new
     {
         status = "ok",
+        databaseProvider = dbConfig.ProviderName,
         utcNow = DateTime.UtcNow,
         snapshotCount,
-        activeDevices
+        activeDevices,
+        notificationLogCount
     });
 });
 
@@ -281,6 +302,63 @@ app.MapPost("/api/v1/admin/test-push", async (
         simulatedFruit = fruitName,
         stockType,
         delivery
+    });
+});
+
+// 5. GET /api/v1/admin/notification-logs?limit=20
+app.MapGet("/api/v1/admin/notification-logs", async (
+    int? limit,
+    AppDbContext db,
+    CancellationToken ct) =>
+{
+    var clampedLimit = Math.Clamp(limit ?? 20, 1, 100);
+
+    var rawLogs = await db.NotificationLogs
+        .AsNoTracking()
+        .Include(l => l.Snapshot)
+        .Include(l => l.Device)
+        .OrderByDescending(l => l.SentAtUtc)
+        .ThenByDescending(l => l.Id)
+        .Take(clampedLimit)
+        .ToListAsync(ct);
+
+    var logs = rawLogs.Select(l =>
+    {
+        List<string> matchedFruits;
+        try
+        {
+            matchedFruits = JsonSerializer.Deserialize<List<string>>(l.MatchedFruitsJson, jsonOptions) ?? [];
+        }
+        catch (JsonException)
+        {
+            matchedFruits = [];
+        }
+
+        var token = l.Device?.ExpoPushToken;
+        var maskedToken = string.IsNullOrWhiteSpace(token)
+            ? null
+            : token.Length <= 24
+                ? token
+                : $"{token[..18]}...{token[^6..]}";
+
+        return new
+        {
+            id = l.Id,
+            snapshotId = l.SnapshotId,
+            stockType = l.Snapshot?.StockType ?? (l.Status.StartsWith("test:", StringComparison.OrdinalIgnoreCase) ? "test" : null),
+            deviceId = l.DeviceId,
+            maskedToken,
+            matchedFruits,
+            sentAtUtc = DateTime.SpecifyKind(l.SentAtUtc, DateTimeKind.Utc),
+            status = l.Status
+        };
+    }).ToList();
+
+    return Results.Ok(new
+    {
+        limit = clampedLimit,
+        count = logs.Count,
+        logs
     });
 });
 
