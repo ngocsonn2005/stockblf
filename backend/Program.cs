@@ -83,13 +83,14 @@ builder.Services.AddHttpClient<IPushNotificationSender, ExpoPushNotificationSend
     AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
 });
 
-// Diff Engine & Polling Worker
+// Diff Engine, In-Memory Cache (prevents unnecessary Neon Postgres wakeups), & Polling Worker
+builder.Services.AddSingleton<StockRuntimeCache>();
 builder.Services.AddScoped<StockSyncService>();
 builder.Services.AddHostedService<StockPollingWorker>();
 
 var app = builder.Build();
 
-// Ensure database & tables exist (enable WAL mode when running on SQLite)
+// Ensure database & tables exist (enable WAL mode when running on SQLite) and hydrate in-memory cache once
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -101,6 +102,9 @@ using (var scope = app.Services.CreateScope())
     {
         await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
     }
+
+    var syncService = scope.ServiceProvider.GetRequiredService<StockSyncService>();
+    await syncService.HydrateCacheFromDbAsync();
 }
 
 app.UseCors();
@@ -110,11 +114,19 @@ var jsonOptions = new JsonSerializerOptions
     PropertyNamingPolicy = JsonNamingPolicy.CamelCase
 };
 
-app.MapGet("/health", async (AppDbContext db, CancellationToken ct) =>
+// Lightweight health check: reads in-memory cache by default so cron-job.org keeps Render awake without waking Neon
+app.MapGet("/health", async (bool? checkDb, StockRuntimeCache cache, IServiceProvider sp, CancellationToken ct) =>
 {
-    var snapshotCount = await db.StockSnapshots.CountAsync(ct);
-    var activeDevices = await db.DeviceSubscriptions.CountAsync(d => d.IsActive, ct);
-    var notificationLogCount = await db.NotificationLogs.CountAsync(ct);
+    if (checkDb == true)
+    {
+        var db = sp.GetRequiredService<AppDbContext>();
+        var liveSnapshots = await db.StockSnapshots.CountAsync(ct);
+        var liveDevices = await db.DeviceSubscriptions.CountAsync(d => d.IsActive, ct);
+        var liveLogs = await db.NotificationLogs.CountAsync(ct);
+        cache.UpdateCounts(liveSnapshots, liveDevices, liveLogs);
+    }
+
+    var (snapshotCount, activeDevices, notificationLogCount) = cache.GetCounts();
     return Results.Ok(new
     {
         status = "ok",
@@ -183,6 +195,7 @@ app.MapGet("/api/v1/fruits", (string? rarity, string? search) =>
 app.MapPost("/api/v1/devices/subscribe", async (
     DeviceSubscribeRequest request,
     AppDbContext db,
+    StockRuntimeCache cache,
     CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(request.ExpoPushToken))
@@ -227,6 +240,8 @@ app.MapPost("/api/v1/devices/subscribe", async (
     }
 
     await db.SaveChangesAsync(ct);
+    var activeDevicesCount = await db.DeviceSubscriptions.CountAsync(d => d.IsActive, ct);
+    cache.UpdateCounts(activeDevices: activeDevicesCount);
 
     return Results.Ok(new DeviceSubscribeResponse(
         Id: existing.Id,
@@ -243,6 +258,7 @@ app.MapPost("/api/v1/admin/test-push", async (
     AdminTestPushRequest request,
     AppDbContext db,
     IPushNotificationSender pushSender,
+    StockRuntimeCache cache,
     CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(request.ExpoPushToken))
@@ -296,6 +312,7 @@ app.MapPost("/api/v1/admin/test-push", async (
         Status = $"test:{delivery.Status}"
     });
     await db.SaveChangesAsync(ct);
+    cache.AdjustCounts(notificationLogDelta: 1);
 
     return Results.Ok(new
     {

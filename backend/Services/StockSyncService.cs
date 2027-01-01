@@ -11,6 +11,7 @@ public sealed class StockSyncService(
     AppDbContext db,
     StockProviderOrchestrator orchestrator,
     IPushNotificationSender pushSender,
+    StockRuntimeCache cache,
     IConfiguration configuration,
     ILogger<StockSyncService> logger)
 {
@@ -64,20 +65,43 @@ public sealed class StockSyncService(
             ct);
     }
 
-    public async Task<LatestStockResponse> GetLatestStockAsync(CancellationToken ct = default)
+    public async Task HydrateCacheFromDbAsync(CancellationToken ct = default)
     {
         var (normalSnapshot, mirageSnapshot) = await LoadLatestSnapshotsAsync(ct);
+        var snapshotCount = await db.StockSnapshots.CountAsync(ct);
+        var activeDevices = await db.DeviceSubscriptions.CountAsync(d => d.IsActive, ct);
+        var notificationLogCount = await db.NotificationLogs.CountAsync(ct);
 
-        if (normalSnapshot is null && mirageSnapshot is null)
+        var nowUtc = DateTime.UtcNow;
+        var normalDto = normalSnapshot is not null
+            ? MapSection(StockTypes.Normal, normalSnapshot, FruitCatalog.ComputeNextResetUtc(nowUtc, 4))
+            : null;
+        var mirageDto = mirageSnapshot is not null
+            ? MapSection(StockTypes.Mirage, mirageSnapshot, FruitCatalog.ComputeNextResetUtc(nowUtc, 2))
+            : null;
+
+        cache.Initialize(normalDto, mirageDto, snapshotCount, activeDevices, notificationLogCount);
+    }
+
+    public async Task<LatestStockResponse> GetLatestStockAsync(CancellationToken ct = default)
+    {
+        if (!cache.IsInitialized)
+        {
+            await HydrateCacheFromDbAsync(ct);
+        }
+
+        var (cachedNormal, cachedMirage) = cache.GetSections();
+
+        if (cachedNormal is null && cachedMirage is null)
         {
             await SyncLock.WaitAsync(ct);
             try
             {
-                (normalSnapshot, mirageSnapshot) = await LoadLatestSnapshotsAsync(ct);
-                if (normalSnapshot is null && mirageSnapshot is null)
+                (cachedNormal, cachedMirage) = cache.GetSections();
+                if (cachedNormal is null && cachedMirage is null)
                 {
                     await SyncCoreAsync(ct);
-                    (normalSnapshot, mirageSnapshot) = await LoadLatestSnapshotsAsync(ct);
+                    (cachedNormal, cachedMirage) = cache.GetSections();
                 }
             }
             catch (Exception ex)
@@ -91,14 +115,14 @@ public sealed class StockSyncService(
         }
 
         var nowUtc = DateTime.UtcNow;
-        var normalSection = MapSection(StockTypes.Normal, normalSnapshot, FruitCatalog.ComputeNextResetUtc(nowUtc, 4));
-        var mirageSection = MapSection(StockTypes.Mirage, mirageSnapshot, FruitCatalog.ComputeNextResetUtc(nowUtc, 2));
+        var normalSection = RefreshSectionTimers(StockTypes.Normal, cachedNormal, FruitCatalog.ComputeNextResetUtc(nowUtc, 4), nowUtc);
+        var mirageSection = RefreshSectionTimers(StockTypes.Mirage, cachedMirage, FruitCatalog.ComputeNextResetUtc(nowUtc, 2), nowUtc);
 
-        var sourceName = normalSnapshot?.SourceName
-                         ?? mirageSnapshot?.SourceName
+        var sourceName = normalSection.SourceName
+                         ?? mirageSection.SourceName
                          ?? "unavailable";
 
-        var fetchedAtUtc = new[] { normalSnapshot?.FetchedAtUtc, mirageSnapshot?.FetchedAtUtc }
+        var fetchedAtUtc = new[] { normalSection.FetchedAtUtc, mirageSection.FetchedAtUtc }
             .Where(d => d.HasValue)
             .Select(d => d!.Value)
             .DefaultIfEmpty(nowUtc)
@@ -193,6 +217,19 @@ public sealed class StockSyncService(
 
         var snapshotHash = SnapshotHasher.ComputeHash(items.Select(i => i.Id));
 
+        // Fast path: check in-memory hash first so unchanged polls make 0 database queries (lets Neon auto-suspend)
+        var cachedHash = cache.GetSnapshotHash(stockType);
+        if (!string.IsNullOrWhiteSpace(cachedHash) &&
+            string.Equals(cachedHash, snapshotHash, StringComparison.OrdinalIgnoreCase))
+        {
+            logger.LogInformation(
+                "No change for {StockType} stock (hash={Hash}, source={Source}, cache-hit, 0 DB queries).",
+                stockType,
+                snapshotHash[..12],
+                sourceName);
+            return;
+        }
+
         var latest = await db.StockSnapshots
             .AsNoTracking()
             .Where(s => s.StockType == stockType)
@@ -201,6 +238,11 @@ public sealed class StockSyncService(
 
         if (latest is not null && string.Equals(latest.SnapshotHash, snapshotHash, StringComparison.OrdinalIgnoreCase))
         {
+            cache.SetSection(MapSection(
+                stockType,
+                latest,
+                FruitCatalog.ComputeNextResetUtc(DateTime.UtcNow, stockType == StockTypes.Normal ? 4 : 2)));
+
             logger.LogInformation(
                 "No change for {StockType} stock (hash={Hash}, source={Source}).",
                 stockType,
@@ -222,6 +264,16 @@ public sealed class StockSyncService(
         db.StockSnapshots.Add(snapshot);
         await db.SaveChangesAsync(ct);
 
+        cache.SetSection(new StockSectionDto(
+            StockType: stockType,
+            Items: items,
+            SnapshotHash: snapshotHash,
+            SourceName: sourceName,
+            FetchedAtUtc: snapshot.FetchedAtUtc,
+            NextResetUtc: snapshot.NextResetUtc,
+            Available: items.Count > 0));
+        cache.AdjustCounts(snapshotDelta: 1);
+
         logger.LogInformation(
             "Saved new {StockType} stock snapshot #{SnapshotId} from '{Source}' with {Count} fruits: [{Fruits}] (hash={Hash}).",
             stockType,
@@ -240,7 +292,12 @@ public sealed class StockSyncService(
         var deletedNormal = await PruneSnapshotsForTypeAsync(StockTypes.Normal, ct);
         var deletedMirage = await PruneSnapshotsForTypeAsync(StockTypes.Mirage, ct);
         var deletedLogs = await PruneNotificationLogsAsync(ct);
-        return (deletedNormal + deletedMirage, deletedLogs);
+        var totalDeletedSnapshots = deletedNormal + deletedMirage;
+        if (totalDeletedSnapshots > 0 || deletedLogs > 0)
+        {
+            cache.AdjustCounts(snapshotDelta: -totalDeletedSnapshots, notificationLogDelta: -deletedLogs);
+        }
+        return (totalDeletedSnapshots, deletedLogs);
     }
 
     private async Task CleanupOldDataSafelyAsync(string stockType, CancellationToken ct)
@@ -252,6 +309,7 @@ public sealed class StockSyncService(
 
             if (deletedSnapshots > 0 || deletedLogs > 0)
             {
+                cache.AdjustCounts(snapshotDelta: -deletedSnapshots, notificationLogDelta: -deletedLogs);
                 logger.LogInformation(
                     "Auto-cleanup removed {DeletedSnapshots} old {StockType} snapshots and {DeletedLogs} old notification logs.",
                     deletedSnapshots,
@@ -412,6 +470,7 @@ public sealed class StockSyncService(
         }
 
         await db.SaveChangesAsync(ct);
+        cache.AdjustCounts(notificationLogDelta: pendingDispatches.Count);
 
         logger.LogInformation(
             "Sent {SentCount}/{TotalCount} push notifications for {StockType} snapshot #{SnapshotId}.",
@@ -419,6 +478,31 @@ public sealed class StockSyncService(
             pendingDispatches.Count,
             snapshot.StockType,
             snapshot.Id);
+    }
+
+    private static StockSectionDto RefreshSectionTimers(
+        string stockType,
+        StockSectionDto? cached,
+        DateTime fallbackNextResetUtc,
+        DateTime nowUtc)
+    {
+        if (cached is null)
+        {
+            return new StockSectionDto(
+                StockType: stockType,
+                Items: [],
+                SnapshotHash: null,
+                SourceName: null,
+                FetchedAtUtc: null,
+                NextResetUtc: fallbackNextResetUtc,
+                Available: false);
+        }
+
+        var nextReset = cached.NextResetUtc > nowUtc
+            ? DateTime.SpecifyKind(cached.NextResetUtc, DateTimeKind.Utc)
+            : fallbackNextResetUtc;
+
+        return cached with { NextResetUtc = nextReset };
     }
 
     private static StockSectionDto MapSection(string stockType, StockSnapshot? snapshot, DateTime fallbackNextResetUtc)
